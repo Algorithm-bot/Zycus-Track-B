@@ -35,6 +35,23 @@ st.set_page_config(
 st.markdown(
     """
     <style>
+    .zycus-rules {
+        margin: 0;
+        color: #1E293B;
+        line-height: 1.5;
+    }
+    .zycus-rules > div {
+        display: grid;
+        grid-template-columns: minmax(13rem, 23%) 1fr;
+        gap: 1rem;
+        padding: 0.55rem 0.75rem;
+        border-top: 1px solid #E2E8F0;
+    }
+    .zycus-rules dt { font-weight: 600; color: #1E40AF; }
+    .zycus-rules dd { margin: 0; }
+    @media (max-width: 720px) {
+        .zycus-rules > div { grid-template-columns: 1fr; gap: 0.2rem; }
+    }
     .contract-serif {
         font-family: Georgia, "Times New Roman", serif;
         font-size: 1rem;
@@ -209,7 +226,14 @@ def _set_action(finding_id: str, action: str, edit_key: str | None = None) -> No
 
 # --- 1. Header ---
 st.title("Zycus Contract Review")
-st.caption("Review vendor contracts against the Zycus procurement playbook and redline deviations.")
+rules = load_playbook()
+with st.expander(f"Zycus procurement playbook · {len(rules)} contract rules", expanded=True):
+    rows = "".join(
+        f"<div><dt>{html.escape(rule['title'])}</dt>"
+        f"<dd>{html.escape(rule['rule_text'])}</dd></div>"
+        for rule in rules
+    )
+    st.html(f'<dl class="zycus-rules">{rows}</dl>')
 
 # Session state defaults
 if "decision_filter" not in st.session_state:
@@ -647,16 +671,11 @@ elif result:
                 st.markdown(f"**Clause {f.clause_number}: {f.clause_title}** — {rule_label}")
                 _render_finding_body(f)
 
-# --- Technical details & Playbook (collapsed by default) ---
-with st.expander("Technical details", expanded=False):
-    if result:
+if result:
+    with st.expander("Technical details", expanded=False):
         st.caption(f"Model used: {result.model_name} | Gemini API calls: {result.api_calls}")
         if result.step_logs:
             st.markdown("**Pipeline Log (grouped by clause)**")
             for group_name, lines in _group_logs_by_clause(result.step_logs).items():
                 st.markdown(f"*{group_name}*")
                 st.code("\n".join(lines), language="text")
-
-    st.markdown("**Zycus Playbook Rules**")
-    for rule in load_playbook():
-        st.markdown(f"- **{rule['title']}**: {rule['rule_text']}")
