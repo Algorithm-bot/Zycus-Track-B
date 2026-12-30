@@ -17,6 +17,16 @@ from streamlit import config as st_config
 # Streamlit's config cache before App's lifespan starts.
 st_config._main_script_path = str(APP_DIR / "contract_ui.py")
 st_config.get_config_options(force_reparse=True)
+print(
+    "THEME_DIAG",
+    {
+        "cwd": os.getcwd(),
+        "config_paths": st_config.get_config_files("config.toml"),
+        "base": st_config.get_option("theme.base"),
+        "primary": st_config.get_option("theme.primaryColor"),
+    },
+    flush=True,
+)
 
 app = st.App(str(APP_DIR / "contract_ui.py"))
 
