@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import unittest
 
+from dataclasses import replace
 from datetime import date
 
 from pypdf import PdfReader, PdfWriter
@@ -157,7 +158,7 @@ class TestPDFReport(unittest.TestCase):
         reader = PdfReader(io.BytesIO(pdf_bytes))
         self.assertGreaterEqual(len(reader.pages), 1)
         extracted = "\n".join(p.extract_text() or "" for p in reader.pages)
-        self.assertIn("Zycus Contract Redlining Report", extracted)
+        self.assertIn("INTERNAL REVIEW REPORT", extracted)
         self.assertIn("₹50,000", extracted)
         self.assertIn("Vendor’s", extracted)
         self.assertIn("ACCEPTED", extracted)
@@ -286,6 +287,80 @@ class TestCleanContractToSend(unittest.TestCase):
         # Edited F3 used edited text
         self.assertIn("the State of New York", clauses[2])
 
+    def test_pending_review_without_proposal_and_non_jurisdiction_placeholder(self):
+        res = self._sample_result()
+        res.preamble += "\nEffective date [INSERT_DATE]"
+        res.findings[1].user_action = "pending"
+        res.findings[1].proposed_redline = ""
+        issues = get_clean_contract_blockers(res, "Delaware")
+        self.assertEqual(len(issues), 2)
+        self.assertIn("F2", issues[0])
+        self.assertIn("[INSERT_DATE]", issues[1])
+        with self.assertRaises(ValueError):
+            build_clean_contract_pdf(res, "Delaware")
+
+    def test_unmatched_ambiguous_and_overlapping_redlines_cannot_replace_clause(self):
+        for excerpt in ("not in source", "a", "15 days"):
+            with self.subTest(excerpt=excerpt):
+                res = self._sample_result()
+                res.findings.append(replace(res.findings[0], finding_id="F4",
+                                            original_excerpt=excerpt, proposed_redline="X"))
+                with self.assertRaisesRegex(ValueError, "F4"):
+                    build_clean_contract_pdf(res, "Delaware")
+                self.assertIn("Late fees accrue", build_clean_contract_parts(res)[1][0])
+
+    def test_edits_use_original_positions_and_strip_markdown(self):
+        res = self._sample_result()
+        res.preamble = "# " + res.preamble
+        res.findings[0].proposed_redline = "within **30 days** of receipt at 2%"
+        res.findings.append(replace(res.findings[0], finding_id="F4", original_excerpt="2%",
+                                    user_action="edited", edited_redline="1%"))
+        preamble, clauses = build_clean_contract_parts(res, "Delaware")
+        self.assertTrue(preamble.startswith("VENDOR SERVICES AGREEMENT"))
+        self.assertEqual(clauses[0], "1. Payment. Customer shall pay within 30 days of receipt at 2%. Late fees accrue at 1% per month.")
+        pdf = PdfReader(io.BytesIO(build_clean_contract_pdf(res, "Delaware")))
+        self.assertNotIn("**", pdf.pages[0].extract_text())
+
+    def test_whole_clause_edit_keeps_number_and_heading(self):
+        res = self._sample_result()
+        res.findings[0].original_excerpt = res.clauses[0].text
+        res.findings[0].proposed_redline = "Payment is due at delivery."
+        self.assertEqual(build_clean_contract_parts(res)[1][0],
+                         "1. Payment. Payment is due at delivery.")
+
+    def test_original_jurisdiction_and_rejected_choice(self):
+        res = self._sample_result()
+        res.findings[2].user_action = "rejected"
+        self.assertFalse(get_clean_contract_blockers(res))
+        res.preamble += "\nCourts of [CHOOSE_JURISDICTION]"
+        self.assertTrue(get_clean_contract_blockers(res))
+        self.assertIn("Courts of Delaware", build_clean_contract_parts(res, "Delaware")[0])
+        self.assertFalse(get_clean_contract_blockers(res, "Delaware"))
+
+    def test_customer_first_and_unnumbered_title(self):
+        res = self._sample_result()
+        res.preamble = ""
+        res.clauses[:0] = [
+            Clause("title", "a", "", "# Support / Agreement"),
+            Clause("parties", "b", "", 'Between Buyer ("Customer") and A&B Ltd. (“Provider”)'),
+        ]
+        self.assertEqual(build_report_filenames(res, date(2026, 12, 30))[1],
+                         "A_B_Ltd_Support_Agreement_2026-12-30.pdf")
+
+    def test_partial_change_in_sentence_without_heading(self):
+        res = self._sample_result()
+        res.clauses[0].text = "1. Customer shall pay within 15 days of receipt. Other terms apply."
+        self.assertEqual(build_clean_contract_parts(res)[1][0],
+                         "1. Customer shall pay within 30 days of receipt. Other terms apply.")
+        self.assertFalse(get_clean_contract_blockers(res, "Delaware"))
+
+    def test_review_annotations_in_replacement_block_export(self):
+        res = self._sample_result()
+        for wording in ("~~15 days~~ 30 days", "30 days\n**Severity:** high", "Zycus review"):
+            res.findings[0].proposed_redline = wording
+            with self.assertRaisesRegex(ValueError, "review notes"):
+                build_clean_contract_pdf(res, "Delaware")
+
     def test_all_accepted_clean_pdf_has_no_internal_text_or_metadata(self) -> None:
         res = self._sample_result()
         res.findings[1].user_action = "accepted"
@@ -304,6 +379,8 @@ class TestCleanContractToSend(unittest.TestCase):
         for forbidden in ("gemini", "human_review", "auto_suggest", "playbook", "zycus review", "severity"):
             self.assertNotIn(forbidden, lower_text)
         meta = reader.metadata or {}
+        for forbidden in ("gemini", "playbook", "zycus review", "severity", "findings"):
+            self.assertNotIn(forbidden, str(meta).lower())
         self.assertEqual(meta.get("/Author", ""), "")
         self.assertEqual(meta.get("/Subject", ""), "")
         self.assertEqual(meta.get("/Creator", ""), "")

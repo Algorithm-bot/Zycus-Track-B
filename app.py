@@ -8,7 +8,7 @@ import re
 
 import streamlit as st
 
-from src.config import AVAILABLE_MODELS, DEFAULT_MODEL, SAMPLE_CONTRACT_PATH, get_api_key
+from src.config import AVAILABLE_MODELS, DEFAULT_MODEL, JURISDICTION_PLACEHOLDER, SAMPLE_CONTRACT_PATH, get_api_key
 from src.input_validator import validate_contract_input
 from src.pipeline import run_pipeline
 from src.playbook import load_playbook
@@ -363,6 +363,9 @@ def _run_review(contract_text: str) -> None:
             api_key=active_key,
             on_progress=on_progress,
         )
+        for key in list(st.session_state):
+            if key == "jurisdiction_choice" or key.startswith("edit_box_"):
+                del st.session_state[key]
         st.session_state["pipeline_result"] = res
         st.session_state["decision_filter"] = "ALL"
         st.rerun()
@@ -440,14 +443,26 @@ result = st.session_state.get("pipeline_result")
 if result and result.validation_error:
     st.error(result.validation_error)
 elif result:
-    # 7. Downloads together at the top of the results (Internal PDF, Contract to send PDF, JSON)
-    st.subheader("Review results")
+    st.subheader("Review results and downloads")
     internal_pdf_name, clean_pdf_name = build_report_filenames(result)
-    j_choice = st.session_state.get("jurisdiction_choice", "")
+    j_choice = ""
+    if any(JURISDICTION_PLACEHOLDER in issue for issue in get_clean_contract_blockers(result)):
+        j_choice = st.text_input(
+            "Governing law / jurisdiction",
+            key="jurisdiction_choice",
+            placeholder="e.g., the State of Delaware",
+        )
     blockers = get_clean_contract_blockers(result, j_choice)
-
-    dl1, dl2, dl3, _ = st.columns([1.2, 1.2, 0.9, 1.7])
-    with dl1:
+    clean_preamble, clean_clauses = build_clean_contract_parts(result, j_choice)
+    preview_text = "\n\n".join(filter(None, [clean_preamble, *clean_clauses]))
+    st.caption("Client preview · Accepted changes and saved edits are applied. Rejected changes keep the original wording.")
+    with st.container(height=220):
+        st.markdown(
+            f'<div class="contract-serif">{html.escape(preview_text)}</div>',
+            unsafe_allow_html=True,
+        )
+    internal, client, json_export = st.columns([2, 2, 1])
+    with internal:
         st.download_button(
             "Internal review report (PDF)",
             data=build_pdf_report(result),
@@ -455,16 +470,22 @@ elif result:
             mime="application/pdf",
             use_container_width=True,
         )
-    with dl2:
+        st.caption("Original report with findings, reasons and review decisions.")
+    with client:
         st.download_button(
             "Contract to send (PDF)",
             data=b"" if blockers else build_clean_contract_pdf(result, j_choice),
             file_name=clean_pdf_name,
             mime="application/pdf",
             disabled=bool(blockers),
+            type="primary",
             use_container_width=True,
         )
-    with dl3:
+        if blockers:
+            st.caption(f"Client PDF locked · {len(blockers)} outstanding item(s) listed below.")
+        else:
+            st.caption("Ready to send to the client · Clean contract without review notes.")
+    with json_export:
         st.download_button(
             "Download JSON",
             data=build_json_report(result),
@@ -473,34 +494,10 @@ elif result:
             use_container_width=True,
         )
 
-    # Contract to send: jurisdiction input, blockers, and clean preview
-    with st.expander("Contract to send — preview & readiness", expanded=bool(blockers)):
-        needs_jurisdiction = any(
-            "[CHOOSE_JURISDICTION]" in (f.edited_redline or f.proposed_redline or "")
-            for f in result.findings
-        )
-        if needs_jurisdiction:
-            j_val = st.text_input(
-                "Governing law / jurisdiction (replaces [CHOOSE_JURISDICTION])",
-                value=j_choice,
-                key="jurisdiction_choice",
-                placeholder="e.g., the State of Delaware",
-            )
-            blockers = get_clean_contract_blockers(result, j_val)
-        else:
-            j_val = j_choice
-
-        if blockers:
-            st.warning("Complete the following before downloading the contract to send:")
-            for b in blockers:
-                st.markdown(f"- {b}")
-
-        clean_preamble, clean_clauses = build_clean_contract_parts(result, j_val)
-        preview_text = "\n\n".join([p for p in [clean_preamble, *clean_clauses] if p.strip()])
-        st.markdown(
-            f'<div class="contract-serif">{html.escape(preview_text)}</div>',
-            unsafe_allow_html=True,
-        )
+    if blockers:
+        st.warning("Complete these items before downloading the contract to send.")
+        for issue in blockers:
+            st.text(issue)
 
     # 3. Summary counts (must add up to total findings; clicking filters the list)
     decisions = [f.decision for f in result.findings]
@@ -607,10 +604,11 @@ elif result:
                     disabled=accept_disabled,
                     use_container_width=True,
                     on_click=_set_action,
-                    args=(item.finding_id, "accepted"),
+                    args=(item.finding_id, "edited", edit_key) if has_edited else (item.finding_id, "accepted"),
                 )
                 b2.button(
-                    "Edit",
+                    "Save edit",
+                    disabled=not has_edited,
                     key=f"edt_{item.finding_id}",
                     use_container_width=True,
                     on_click=_set_action,

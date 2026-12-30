@@ -1,4 +1,4 @@
-"""Report generation (Markdown, JSON, PDF) and document text extraction (.docx, .pdf)."""
+"""Report generation (JSON, PDF) and document text extraction (.docx, .pdf)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 
 from src.config import JURISDICTION_PLACEHOLDER
 from src.models import Clause, PipelineResult
-from src.redliner import apply_redline_to_clause
 
 
 class PDFExtractionError(ValueError):
@@ -309,32 +308,24 @@ def build_pdf_report(result: PipelineResult) -> bytes:
 
 def sanitize_filename_part(value: str, fallback: str = "Document") -> str:
     """Remove unsafe filename characters and collapse underscores."""
-    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", (value or "").strip()).strip("_")
-    return cleaned[:60] if cleaned else fallback
+    cleaned = re.sub(r"[\W_]+", "_", (value or "").strip()).strip("_")
+    return cleaned[:60].rstrip("_") or fallback
 
 
 def extract_contract_metadata(preamble: str, clauses: list[Clause]) -> tuple[str, str]:
     """Extract (vendor_name, agreement_title) from contract text without hardcoding."""
-    lines = [ln.strip() for ln in (preamble or "").splitlines() if ln.strip()]
-    agreement_title = "Agreement"
-    for ln in lines:
-        if len(ln) <= 80 and not ln.lower().startswith(("this ", "between ", "entered ")):
-            agreement_title = ln
-            break
-
-    search_text = preamble or ""
-    if not search_text and clauses:
-        search_text = clauses[0].text
-
-    vendor_name = "Vendor"
-    m_vendor = re.search(
-        r"(?:between|and)\s+([A-Z][A-Za-z0-9&.,'\-\s]{1,70}?)\s*\(\s*\"?(?:Vendor|Provider|Supplier|Contractor)\"?\s*\)",
-        search_text,
-        re.IGNORECASE,
-    )
-    if m_vendor:
-        vendor_name = m_vendor.group(1).strip().rstrip(",")
-
+    search_text = _plain_text(preamble + "\n" + "\n".join(c.text for c in clauses[:3]))
+    first = next((line.strip() for line in search_text.splitlines() if line.strip()), "")
+    agreement_title = first if _is_title(first) else "Agreement"
+    role = r"(?:Vendor|Provider|Supplier|Contractor|Service Provider)"
+    vendor = re.search(rf"^\s*{role}\s*:\s*([^\n(]+)", search_text, re.I | re.M)
+    if not vendor:
+        vendor = re.search(
+            rf"(?:\bbetween\b|\band\b|^(?!.*\bbetween\b))\s*"
+            rf"([^()\n]{{1,150}}?)\s*\(\s*(?:the\s+)?[\"'“‘]?{role}[\"'”’]?\s*\)",
+            search_text, re.I | re.M,
+        )
+    vendor_name = vendor[1].strip().rstrip(",") if vendor else "Vendor"
     return vendor_name, agreement_title
 
 
@@ -374,72 +365,126 @@ def _register_serif_fonts() -> tuple[str, str]:
     return "Times-Roman", "Times-Bold"
 
 
-def build_clean_contract_parts(
-    result: PipelineResult,
-    jurisdiction_choice: str = "",
-) -> tuple[str, list[str]]:
-    """Build (preamble, list_of_clause_texts) applying ONLY accepted or edited redlines."""
-    j_val = (jurisdiction_choice or "").strip()
-    by_clause: dict[str, list] = {}
+_NUMBER = r"(?:(?:Section|Article|Clause)\s+\d+(?:\.\d+)*[.)]?|\d+(?:\.\d+)*[.)]|\d+(?:\.\d+)+)[ \t]+"
+_HEADING = re.compile(
+    rf"^({_NUMBER}(?:(?![^\n.:]*\b(?:shall|must|will|may|\d+)\b)"
+    r"(?:[^\n.:]{1,100}?(?:[.:]| [–—-])(?=\s)|[^\n.:]{1,85}(?=\n)))?)",
+    re.IGNORECASE,
+)
+_PLACEHOLDER = re.compile(
+    r"\[[^\]\n]+\]|\{\{[^{}\n]+\}\}|\{[A-Z][A-Z0-9_ ]*\}|"
+    r"<[A-Z][A-Z0-9_ ]*>|\b(?:TBD|TBC|TO BE FILLED)\b|_{3,}"
+)
+
+
+def _plain_text(text: str) -> str:
+    """Strip formatting after matching against the unmodified source."""
+    text = re.sub(r"(?m)^[ \t]*(?:#{1,6}|>|[-*+])\s+", "", text)
+    text = re.sub(r"\[([^\]\n]+)\]\(([^)\n]+)\)", r"\1 (\2)", text)
+    return re.sub(r"(?<!\w)(\*{1,2}|_{1,2}|\x60)(?=\S)(.+?)(?<=\S)\1(?!\w)", r"\2", text)
+
+
+def _is_title(line: str) -> bool:
+    return bool(line and len(line) <= 150 and not re.match(
+        rf"(?:{_NUMBER}|this |between |entered |vendor:|customer:)", line, re.IGNORECASE
+    ))
+
+
+def _prepare_contract(result: PipelineResult, jurisdiction: str) -> tuple[str, list[str], list[str]]:
+    blockers = []
+    # Resolve every edit against the same original, even when a replacement
+    # introduces words that another finding targets.
+    edits: dict[int, list[tuple[int, int, str]]] = {}
     for f in result.findings:
-        by_clause.setdefault(f.clause_number, []).append(f)
+        label = f"Clause {f.clause_number} ({f.clause_title}), {f.finding_id}"
+        if f.user_action == "pending":
+            if f.decision in ("HUMAN_REVIEW", "AUTO_SUGGEST") or f.proposed_redline:
+                blockers.append(f"{label} needs a decision. Accept, edit or reject it.")
+            continue
+        if f.user_action not in ("accepted", "edited"):
+            continue
+        replacement = (f.edited_redline if f.user_action == "edited" else f.proposed_redline).strip()
+        if not replacement:
+            if f.user_action == "edited" or f.decision == "AUTO_SUGGEST":
+                blockers.append(f"{label} needs replacement text or rejection.")
+            continue
 
-    clean_clauses: list[str] = []
-    for clause in result.clauses:
-        current_text = clause.text
-        for f in by_clause.get(clause.number, []):
-            if f.user_action not in ("accepted", "edited"):
+        candidates = [i for i, c in enumerate(result.clauses) if c.number == f.clause_number]
+        if len(candidates) > 1:
+            candidates = [i for i in candidates if result.clauses[i].text == f.clause_text]
+        tokens = (f.original_excerpt or f.exact_quote).split()
+        pattern = r"\s+".join(map(re.escape, tokens))
+        matches = [(i, m) for i in candidates if pattern
+                   for m in re.finditer(pattern, result.clauses[i].text)]
+        if len(matches) != 1:
+            blockers.append(f"{label} has no unique source match. Reject it or review the source again.")
+            continue
+        i, match = matches[0]
+        start, end = match.span()
+        source = result.clauses[i].text
+        heading = _HEADING.match(source)
+        if heading and start < heading.end():
+            prefix = source[start:heading.end()].rstrip()
+            if end <= heading.end():
+                blockers.append(f"{label} changes the heading. Reject it to keep the original heading.")
                 continue
-            replacement = (
-                f.edited_redline.strip()
-                if f.user_action == "edited" and f.edited_redline.strip()
-                else f.proposed_redline.strip()
-            )
-            if not replacement:
+            if prefix and (replacement == prefix or replacement.startswith(prefix + " ") or replacement.startswith(prefix + "\n")):
+                replacement = replacement[len(prefix):].lstrip()
+            elif _HEADING.match(replacement):
+                blockers.append(f"{label} needs an edit to retain the original numbering and heading.")
                 continue
-            orig_excerpt = f.original_excerpt or f.exact_quote or ""
-            updated, applied = apply_redline_to_clause(current_text, orig_excerpt, replacement)
-            if applied:
-                current_text = updated
-            else:
-                current_text = replacement
+            start = heading.end()
+            while start < end and source[start].isspace():
+                start += 1
+            if not replacement or start >= end:
+                blockers.append(f"{label} needs clause wording or rejection.")
+                continue
+        spans = edits.setdefault(i, [])
+        if any(start < right and end > left for left, right, _ in spans):
+            blockers.append(f"{label} overlaps another change. Reject one of the overlapping changes.")
+            continue
+        spans.append((start, end, replacement))
 
-        if j_val and JURISDICTION_PLACEHOLDER in current_text:
-            current_text = current_text.replace(JURISDICTION_PLACEHOLDER, j_val)
-        clean_clauses.append(current_text)
+    def finish(text: str, location: str) -> str:
+        if jurisdiction.strip():
+            text = text.replace(JURISDICTION_PLACEHOLDER, jurisdiction.strip())
+        text = _plain_text(text)
+        if re.search(r"~~.+?~~|</?(?:del|ins)>|\bZycus\s+review\b|"
+                     r"^\s*(?:severity|risk note|playbook rule|verification notes|findings?|reason|model)\s*:",
+                     text, re.I | re.M):
+            blockers.append(f"{location} contains review notes or change marks. Remove them before sending.")
+        for token in dict.fromkeys(_PLACEHOLDER.findall(text)):
+            action = "Enter the jurisdiction." if token == JURISDICTION_PLACEHOLDER else "Complete the source or edit the wording."
+            blockers.append(f"{location} contains {token}. {action}")
+        return text
 
-    return result.preamble, clean_clauses
-
-
-def get_clean_contract_blockers(
-    result: PipelineResult,
-    jurisdiction_choice: str = "",
-) -> list[str]:
-    """Return reasons why the clean contract cannot be downloaded yet."""
-    blockers: list[str] = []
-    for f in result.findings:
-        if f.decision in ("HUMAN_REVIEW", "AUTO_SUGGEST") and f.user_action == "pending":
-            blockers.append(
-                f"Clause {f.clause_number} ({f.clause_title}): undecided item — choose Accept, Edit, or Reject."
-            )
-
-    preamble, clean_clauses = build_clean_contract_parts(result, jurisdiction_choice)
-    full_text = "\n".join([preamble, *clean_clauses])
-    if JURISDICTION_PLACEHOLDER in full_text:
-        blockers.append(
-            f"Placeholder {JURISDICTION_PLACEHOLDER} remains in the contract — enter a governing law / jurisdiction."
-        )
-    return blockers
+    preamble = finish(result.preamble, "Preamble")
+    clauses = []
+    for i, clause in enumerate(result.clauses):
+        text = clause.text
+        for start, end, replacement in sorted(edits.get(i, []), reverse=True):
+            text = text[:start] + replacement + text[end:]
+        clauses.append(finish(text, f"Clause {clause.number}"))
+    return preamble, clauses, blockers
 
 
-def build_clean_contract_pdf(
-    result: PipelineResult,
-    jurisdiction_choice: str = "",
-) -> bytes:
-    """Build a clean, formatted contract PDF with serif font, bold headings, justified text, and page numbers."""
+def build_clean_contract_parts(result: PipelineResult, jurisdiction_choice: str = "") -> tuple[str, list[str]]:
+    preamble, clauses, _ = _prepare_contract(result, jurisdiction_choice)
+    return preamble, clauses
+
+
+def get_clean_contract_blockers(result: PipelineResult, jurisdiction_choice: str = "") -> list[str]:
+    return _prepare_contract(result, jurisdiction_choice)[2]
+
+
+def build_clean_contract_pdf(result: PipelineResult, jurisdiction_choice: str = "") -> bytes:
+    """Generate the sendable PDF only after the reviewed draft passes all checks."""
+    preamble, clean_clauses, blockers = _prepare_contract(result, jurisdiction_choice)
+    if blockers:
+        raise ValueError("\n".join(blockers))
     font_reg, font_bold = _register_serif_fonts()
-    _, agreement_title = extract_contract_metadata(result.preamble, result.clauses)
-    preamble, clean_clauses = build_clean_contract_parts(result, jurisdiction_choice)
+    pdfmetrics.registerFontFamily("ContractSerif", normal=font_reg, bold=font_bold)
+    _, agreement_title = extract_contract_metadata(preamble, result.clauses)
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -476,26 +521,20 @@ def build_clean_contract_pdf(
     )
 
     story = []
-    preamble_lines = [ln.strip() for ln in (preamble or "").splitlines() if ln.strip()]
-    for idx, ln in enumerate(preamble_lines):
-        if idx == 0 and len(ln) <= 80 and not ln.lower().startswith(("this ", "between ", "entered ")):
-            story.append(Paragraph(escape(ln), title_style))
-        else:
-            story.append(Paragraph(escape(ln), body_style))
-
-    heading_re = re.compile(
-        r"^((?:(?:Section|Article|Clause)\s+)?\d+(?:\.\d+)*[.)]\s+[A-Z][A-Za-z0-9 &/,_-]{1,60}?(?:\.|:|\s[-–—]))\s*(.*)$",
-        re.DOTALL,
-    )
-    for clause_text in clean_clauses:
-        m = heading_re.match(clause_text.strip())
-        if m:
-            head = escape(m.group(1).strip())
-            rest = escape(m.group(2).strip())
-            markup = f"<b>{head}</b> {rest}" if rest else f"<b>{head}</b>"
-        else:
-            markup = escape(clause_text.strip())
-        story.append(Paragraph(markup.replace("\n", "<br/>"), body_style))
+    for part in [preamble, *clean_clauses]:
+        for line in part.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if not story and _is_title(line):
+                story.append(Paragraph(escape(line), title_style))
+                continue
+            heading = _HEADING.match(line + "\n")
+            if heading:
+                markup = f"<b>{escape(heading[1])}</b>{escape(line[heading.end():])}"
+            else:
+                markup = escape(line)
+            story.append(Paragraph(markup, body_style))
 
     def _draw_page_number(canvas_obj, _doc) -> None:
         canvas_obj.saveState()
@@ -505,49 +544,6 @@ def build_clean_contract_pdf(
 
     doc.build(story, onFirstPage=_draw_page_number, onLaterPages=_draw_page_number)
     return buf.getvalue()
-
-
-def build_markdown_report(result: PipelineResult) -> str:
-    """Build a downloadable Markdown redline report."""
-    lines = [
-        "# Contract Redlining Report (Zycus — Customer)",
-        "",
-        f"- **Model:** `{result.model_name}`",
-        f"- **Clauses Analyzed:** {len(result.clauses)}",
-        f"- **Total Findings:** {len(result.findings)}",
-        f"- **Gemini API Calls:** {result.api_calls}",
-        "",
-        "## Findings",
-        "",
-    ]
-    for f in result.findings:
-        final_text = (
-            f.edited_redline.strip()
-            if f.user_action == "edited" and f.edited_redline.strip()
-            else f.proposed_redline
-        )
-        lines.extend(
-            [
-                f"### {f.finding_id} — Clause {f.clause_number}: {f.clause_title}",
-                f"- **Rule:** `{f.rule_id}` ({f.rule_title})",
-                f"- **Decision:** `{f.decision}` | **Severity:** `{f.severity}` | **User Action:** `{f.user_action}`",
-                f"- **Quote Verified:** `{f.quote_verified}`",
-                f"- **Reason:** {f.reason}",
-            ]
-        )
-        if f.exact_quote:
-            lines.append(f"- **Exact Quote:** > {f.exact_quote}")
-        if final_text:
-            lines.extend(
-                [
-                    f"- **Original Excerpt:** `{f.original_excerpt}`",
-                    f"- **Proposed / Final Redline:** `{final_text}`",
-                ]
-            )
-        if f.verification_notes:
-            lines.append(f"- **Verification:** {f.verification_notes} (retries: {f.retry_count})")
-        lines.append("")
-    return "\n".join(lines)
 
 
 def build_json_report(result: PipelineResult) -> str:
