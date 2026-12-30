@@ -1,0 +1,70 @@
+[
+  {
+    "rule_id": "R1_LIABILITY_CAP",
+    "title": "Liability Cap",
+    "category": "liability",
+    "rule_text": "Liability cap must not exceed 12 months of fees paid under the agreement.",
+    "why_it_matters": "Uncapped or excessive liability exposure is a standard deal-breaker for procurement contracts.",
+    "threshold_months": 12,
+    "default_severity": "escalate",
+    "keywords": ["liability", "cap", "limit", "fees paid", "damages", "consequential", "indirect", "months"]
+  },
+  {
+    "rule_id": "R2_TERMINATION_CONVENIENCE",
+    "title": "Termination for Convenience",
+    "category": "termination",
+    "rule_text": "Termination for convenience requires at least 30 days' written notice.",
+    "why_it_matters": "Shorter notice periods don't give enough time to transition critical procurement workflows.",
+    "min_notice_days": 30,
+    "default_severity": "negotiate",
+    "keywords": ["terminate", "termination", "convenience", "written notice", "days"]
+  },
+  {
+    "rule_id": "R3_AUTO_RENEWAL",
+    "title": "Auto-Renewal",
+    "category": "auto_renewal",
+    "rule_text": "Auto-renewal terms must include a notice period of at least 30 days before renewal, and must be cancellable without penalty.",
+    "why_it_matters": "Silent auto-renewals with penalties trap the company into unwanted terms.",
+    "min_notice_days": 30,
+    "requires_no_penalty": true,
+    "default_severity": "negotiate",
+    "keywords": ["auto-renew", "automatically renewing", "renewal", "non-renewal", "notice", "penalty", "term"]
+  },
+  {
+    "rule_id": "R4_DATA_OWNERSHIP",
+    "title": "Data Ownership",
+    "category": "data_ownership",
+    "rule_text": "Data ownership: all data processed under the agreement remains the property of Zycus (or its customer, where applicable).",
+    "why_it_matters": "Ambiguous data ownership clauses create downstream compliance and IP risk.",
+    "default_severity": "escalate",
+    "keywords": ["data", "ownership", "property", "insights", "derivative", "processed", "improve its products"]
+  },
+  {
+    "rule_id": "R5_INDEMNIFICATION",
+    "title": "Mutual Indemnification",
+    "category": "indemnification",
+    "rule_text": "Indemnification must be mutual, not one-sided.",
+    "why_it_matters": "One-sided indemnification unfairly shifts risk onto Zycus.",
+    "default_severity": "escalate",
+    "keywords": ["indemnify", "indemnification", "defend", "hold harmless", "mutual", "claims"]
+  },
+  {
+    "rule_id": "R6_PAYMENT_TERMS",
+    "title": "Payment Terms",
+    "category": "payment",
+    "rule_text": "Payment terms should be Net 30 or longer; anything shorter needs escalation.",
+    "why_it_matters": "Shorter payment cycles create working-capital strain and are non-standard.",
+    "min_payment_days": 30,
+    "default_severity": "escalate",
+    "keywords": ["payment", "pay", "invoiced", "invoice", "net 30", "days", "fees", "late payments"]
+  },
+  {
+    "rule_id": "R7_GOVERNING_LAW",
+    "title": "Governing Law & Jurisdiction",
+    "category": "governing_law",
+    "rule_text": "Governing law/jurisdiction should be a mutually neutral or Zycus-favorable jurisdiction, not automatically the counterparty's home jurisdiction.",
+    "why_it_matters": "Unfavorable jurisdiction increases legal cost and risk if disputes arise.",
+    "default_severity": "negotiate",
+    "keywords": ["governing law", "jurisdiction", "courts", "construed", "venue", "headquarters"]
+  }
+]
