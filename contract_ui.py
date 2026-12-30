@@ -35,6 +35,10 @@ st.set_page_config(
 st.markdown(
     """
     <style>
+    [data-testid="stAppDeployButton"],
+    [data-testid="stMainMenu"] {
+        display: none !important;
+    }
     .zycus-rules {
         margin: 0;
         color: #1E293B;
@@ -208,8 +212,8 @@ def _plain_rule_name(f) -> str:
 
 
 def _set_filter(key: str) -> None:
-    current = st.session_state.get("decision_filter", "ALL")
-    st.session_state["decision_filter"] = "ALL" if current == key else key
+    st.session_state["decision_filter"] = key
+    st.session_state["focus_findings"] = True
 
 
 def _set_action(finding_id: str, action: str, edit_key: str | None = None) -> None:
@@ -218,10 +222,29 @@ def _set_action(finding_id: str, action: str, edit_key: str | None = None) -> No
         return
     for item in res.findings:
         if item.finding_id == finding_id:
-            if action == "edited" and edit_key is not None:
-                item.edited_redline = st.session_state.get(edit_key, "")
+            if edit_key and action in ("accepted", "edited"):
+                text = st.session_state.get(edit_key, "").strip()
+                changed = text != item.proposed_redline.strip()
+                if not text and (item.proposed_redline or action == "edited"):
+                    st.session_state["edit_error"] = (finding_id, "Enter replacement wording or reject the change.")
+                    return
+                if not changed and (action == "edited" or item.verification_passed is False):
+                    st.session_state["edit_error"] = (finding_id, "Change the wording before saving an edit.")
+                    return
+                if changed:
+                    item.edited_redline = text
+                    action = "edited"
+                else:
+                    item.edited_redline = ""
             item.user_action = action
+            label = "Reopened" if action == "pending" else ACTION_LABELS[action]
+            st.session_state["review_notice"] = f"{label} clause {item.clause_number} · {_plain_rule_name(item)}"
             break
+
+
+def _resolve_finding(finding_id: str) -> None:
+    _set_action(finding_id, "pending")
+    _set_filter("ALL")
 
 
 # --- 1. Header ---
@@ -460,15 +483,12 @@ result = st.session_state.get("pipeline_result")
 if result and result.validation_error:
     st.error(result.validation_error)
 elif result:
-    st.subheader("Review results and downloads")
+    st.subheader("Review results and downloads", anchor="downloads")
     internal_pdf_name, clean_pdf_name = build_report_filenames(result)
-    j_choice = ""
-    if any(JURISDICTION_PLACEHOLDER in issue for issue in get_clean_contract_blockers(result)):
-        j_choice = st.text_input(
-            "Governing law / jurisdiction",
-            key="jurisdiction_choice",
-            placeholder="e.g., the State of Delaware",
-        )
+    needs_jurisdiction = any(
+        JURISDICTION_PLACEHOLDER in issue for issue in get_clean_contract_blockers(result)
+    )
+    j_choice = st.session_state.get("jurisdiction_choice", "") if needs_jurisdiction else ""
     blockers = get_clean_contract_blockers(result, j_choice)
     clean_preamble, clean_clauses = build_clean_contract_parts(result, j_choice)
     preview_text = "\n\n".join(filter(None, [clean_preamble, *clean_clauses]))
@@ -499,7 +519,11 @@ elif result:
             use_container_width=True,
         )
         if blockers:
-            st.caption(f"Client PDF locked · {len(blockers)} outstanding item(s) listed below.")
+            st.caption("Client PDF locked")
+            st.text(blockers[0])
+            if len(blockers) > 1:
+                st.caption(f"{len(blockers) - 1} more outstanding")
+            st.markdown("[Resolve PDF requirements](#pdf-requirements)")
         else:
             st.caption("Ready to send to the client · Clean contract without review notes.")
     with json_export:
@@ -510,11 +534,6 @@ elif result:
             mime="application/json",
             use_container_width=True,
         )
-
-    if blockers:
-        st.warning("Complete these items before downloading the contract to send.")
-        for issue in blockers:
-            st.text(issue)
 
     # 3. Summary counts (must add up to total findings; clicking filters the list)
     decisions = [f.decision for f in result.findings]
@@ -529,13 +548,15 @@ elif result:
     st.caption(f"{reviewed_count} of {total_findings} reviewed")
 
     active_filter = st.session_state.get("decision_filter", "ALL")
-    c1, c2, c3, c4, c5 = st.columns(5)
+    with st.container(key="review_filters"):
+        c1, c2, c3, c4, c5 = st.columns(5)
     c1.button(
         f"All ({total_findings})",
         key="flt_all",
         use_container_width=True,
         type="primary" if active_filter == "ALL" else "secondary",
-        on_click=lambda: st.session_state.update({"decision_filter": "ALL"}),
+        on_click=_set_filter,
+        args=("ALL",),
     )
     c2.button(
         f"Needs review ({cnt_review})",
@@ -577,7 +598,73 @@ elif result:
     else:
         visible_findings = sorted_findings
 
-    for f in visible_findings:
+    reviewed = [f for f in visible_findings if f.user_action != "pending"]
+    pending = [f for f in visible_findings if f.user_action == "pending"]
+    notice = st.session_state.pop("review_notice", None)
+    if notice:
+        st.toast(notice)
+    edit_error = st.session_state.pop("edit_error", None)
+
+    if not visible_findings:
+        empty_message = {
+            "ALL": "No findings for this contract.",
+            "HUMAN_REVIEW": "No findings need your review.",
+            "AUTO_SUGGEST": "No suggested fixes for this contract.",
+            "NO_RULE": "No findings are outside the playbook.",
+            "COMPLIANT": "No compliant findings for this contract.",
+        }
+        st.info(empty_message[active_filter])
+    else:
+        category = DECISION_LABELS.get(active_filter, "All findings")
+        st.subheader(f"{category} · {len(visible_findings)} of {total_findings}")
+
+    if reviewed:
+        with st.expander(f"Reviewed ({len(reviewed)})"):
+            for item in reviewed:
+                detail, reopen = st.columns([4, 1])
+                detail.write(f"Clause {item.clause_number} · {_plain_rule_name(item)} · {ACTION_LABELS[item.user_action]}")
+                if item.user_action == "edited":
+                    detail.text(item.edited_redline)
+                elif item.user_action == "accepted" and item.proposed_redline:
+                    detail.text(item.proposed_redline)
+                else:
+                    detail.text(item.clause_text)
+                reopen.button("Reopen", key=f"reopen_{item.finding_id}", on_click=_set_action,
+                              args=(item.finding_id, "pending"))
+    if blockers or needs_jurisdiction:
+        st.subheader("Client PDF requirements", anchor="pdf-requirements")
+    if blockers:
+        if not pending and reviewed:
+            st.warning("No pending decisions in this view. The full contract still needs attention.")
+        for issue in blockers:
+            st.text(issue)
+        if active_filter != "ALL" and any(
+            f.user_action == "pending" and f.decision != active_filter
+            and (f.decision in ("HUMAN_REVIEW", "AUTO_SUGGEST") or f.proposed_redline)
+            for f in result.findings
+        ):
+            st.button("Show all pending decisions", key="show_pending", on_click=_set_filter, args=("ALL",))
+        for item in result.findings:
+            if item.user_action not in ("accepted", "edited"):
+                continue
+            label = f"Clause {item.clause_number} ({item.clause_title}), {item.finding_id} "
+            if any(issue.startswith(label) for issue in blockers):
+                st.button(
+                    f"Reopen clause {item.clause_number} · {item.finding_id}",
+                    key=f"resolve_{item.finding_id}", on_click=_resolve_finding,
+                    args=(item.finding_id,),
+                )
+    if needs_jurisdiction:
+        st.text_input(
+            "Governing law / jurisdiction",
+            key="jurisdiction_choice",
+            placeholder="Enter the agreed jurisdiction",
+            help="Press Enter to apply the jurisdiction to the client PDF.",
+        )
+    if not blockers and (needs_jurisdiction or (reviewed and not pending)):
+        st.success("The client PDF is ready. [Go to downloads](#downloads)")
+
+    for f in pending:
         status_label = DECISION_LABELS.get(f.decision, f.decision)
         pill_cls = DECISION_PILL_CLASS.get(f.decision, "pill-norule")
         sev_label = SEVERITY_LABELS.get(f.severity, f.severity.title())
@@ -603,41 +690,31 @@ elif result:
                 st.markdown(_render_clause_redline_html(item), unsafe_allow_html=True)
 
                 edit_key = f"edit_box_{item.finding_id}"
-                current_edit = st.text_area(
-                    "Edit replacement wording",
-                    value=item.edited_redline or item.proposed_redline,
-                    key=edit_key,
-                    height=90,
-                )
-                has_edited = bool(current_edit.strip()) and (
-                    current_edit.strip() != (item.proposed_redline or "").strip()
-                )
-                accept_disabled = item.verification_passed is False and not has_edited
-
-                b1, b2, b3, _ = st.columns([1, 1, 1, 3])
-                b1.button(
-                    "Accept",
-                    key=f"acc_{item.finding_id}",
-                    disabled=accept_disabled,
-                    use_container_width=True,
-                    on_click=_set_action,
-                    args=(item.finding_id, "edited", edit_key) if has_edited else (item.finding_id, "accepted"),
-                )
-                b2.button(
-                    "Save edit",
-                    disabled=not has_edited,
-                    key=f"edt_{item.finding_id}",
-                    use_container_width=True,
-                    on_click=_set_action,
-                    args=(item.finding_id, "edited", edit_key),
-                )
-                b3.button(
-                    "Reject",
-                    key=f"rej_{item.finding_id}",
-                    use_container_width=True,
-                    on_click=_set_action,
-                    args=(item.finding_id, "rejected"),
-                )
+                # Submit the current draft and decision together. Ctrl+Enter
+                # invokes the first submit button, so Save edit must come first.
+                with st.form(f"decision_{item.finding_id}", border=False):
+                    st.text_area(
+                        "Edit replacement wording",
+                        value=item.edited_redline or item.proposed_redline,
+                        key=edit_key,
+                        height=90,
+                    )
+                    if edit_error and edit_error[0] == item.finding_id:
+                        st.warning(edit_error[1])
+                    save, accept, reject, _ = st.columns([1, 1, 1, 3])
+                    save.form_submit_button(
+                        "Save edit", key=f"edt_{item.finding_id}", width="stretch",
+                        on_click=_set_action, args=(item.finding_id, "edited", edit_key),
+                    )
+                    accept.form_submit_button(
+                        "Accept", key=f"acc_{item.finding_id}", width="stretch",
+                        disabled=item.verification_passed is False,
+                        on_click=_set_action, args=(item.finding_id, "accepted", edit_key),
+                    )
+                    reject.form_submit_button(
+                        "Reject", key=f"rej_{item.finding_id}", width="stretch",
+                        on_click=_set_action, args=(item.finding_id, "rejected"),
+                    )
             else:
                 # NO_RULE or COMPLIANT without redline
                 st.markdown(
@@ -660,7 +737,7 @@ elif result:
                     args=(item.finding_id, "rejected"),
                 )
 
-        if f.decision == "COMPLIANT":
+        if f.decision == "COMPLIANT" and active_filter == "ALL":
             with st.expander(
                 f"Clause {f.clause_number}: {f.clause_title} — {rule_label} ({status_label})",
                 expanded=False,
@@ -670,6 +747,23 @@ elif result:
             with st.container(border=True):
                 st.markdown(f"**Clause {f.clause_number}: {f.clause_title}** — {rule_label}")
                 _render_finding_body(f)
+
+    # Keep the buttons and first matching clause together on filter clicks only.
+    if st.session_state.pop("focus_findings", False):
+        st.html(
+            """
+            <script>
+            requestAnimationFrame(() => {
+                const filters = document.querySelector(".st-key-review_filters");
+                if (filters) {
+                    filters.style.scrollMarginTop = "4rem";
+                    filters.scrollIntoView({block: "start"});
+                }
+            });
+            </script>
+            """,
+            unsafe_allow_javascript=True,
+        )
 
 if result:
     with st.expander("Technical details", expanded=False):
