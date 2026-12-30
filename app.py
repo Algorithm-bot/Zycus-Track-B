@@ -11,6 +11,12 @@ APP_DIR = Path(__file__).resolve().parent
 os.chdir(APP_DIR)
 
 import streamlit as st
+from streamlit import config as st_config
+
+# Force config discovery after setting the path. Some ASGI imports initialize
+# Streamlit's config cache before App's lifespan starts.
+st_config._main_script_path = str(APP_DIR / "contract_ui.py")
+st_config.get_config_options(force_reparse=True)
 
 app = st.App(str(APP_DIR / "contract_ui.py"))
 
