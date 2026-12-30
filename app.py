@@ -1,14 +1,14 @@
 """ASGI entry point for Vercel and the local Streamlit CLI."""
 
+import os
 from pathlib import Path
 
-from streamlit import config
-
-# st.App's external ASGI startup does not set this path like ``streamlit run``
-# does. Without it, Streamlit only searches the process working directory for
-# config.toml, which can miss this project's .streamlit/config.toml on Vercel.
 APP_DIR = Path(__file__).resolve().parent
-config._main_script_path = str(APP_DIR / "app.py")
+
+# st.App's ASGI startup does not set the main-script path like ``streamlit run``
+# does. Streamlit therefore discovers project config from the process working
+# directory. Anchor it to this project before Streamlit loads its config.
+os.chdir(APP_DIR)
 
 import streamlit as st
 
