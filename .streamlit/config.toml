@@ -6,6 +6,15 @@ secondaryBackgroundColor = "#F8FAFC"
 textColor = "#0F172A"
 font = "sans serif"
 
+# Define both custom variants so Streamlit's System preference uses this
+# configured pair rather than its built-in light/dark presets.
+[theme.light]
+primaryColor = "#1D4ED8"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F8FAFC"
+textColor = "#0F172A"
+font = "sans serif"
+
 # Vercel browsers can request dark appearance through prefers-color-scheme.
 # Keep that variant on the same light palette so system dark mode cannot make
 # the app's dark text unreadable.
