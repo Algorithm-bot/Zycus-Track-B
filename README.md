@@ -41,8 +41,20 @@ Run unit tests (boundary cases `29/30/31` days, `11/12/13` month liability caps,
 python -m unittest discover -s tests -v
 ```
 
+## Vercel deployment
+
+Deploy the repository root with Vercel's Python runtime. Keep both `app.py` and
+`contract_ui.py` in the deployment. Vercel imports `app:app` and Streamlit runs
+`contract_ui.py` for each session. Leave the build and output settings at their defaults.
+
+Set `GEMINI_API_KEY` in the project's environment variables and enable Fluid
+compute for WebSockets. Redeploy after changing these settings. Restrict access
+before uploading private contracts. Review decisions live in session memory
+and can be lost if a connection reaches the function timeout or reconnects to
+another instance.
+
 ## Configuration
-- `GEMINI_MODEL` env var (or sidebar dropdown in the UI): defaults to `gemini-3.5-flash-lite` (confirmed on free tier; `gemini-3.8-flash` also selectable).
+- Set the `GEMINI_MODEL` environment variable to change the default model (`gemini-3.5-flash-lite`).
 - Rate-limit pacing (`4.2s` interval) and exponential backoff in `src/gemini_client.py` keep runs within the free-tier 15 RPM limit.
 
 ## Deploy to Streamlit Community Cloud
