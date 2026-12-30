@@ -85,6 +85,7 @@ class GeminiService:
         model_name: str = DEFAULT_MODEL,
         api_key: str | None = None,
         min_interval_sec: float = 4.2,
+        on_retry: Callable[[str], None] | None = None,
     ):
         resolved_key = api_key or get_api_key()
         if not resolved_key:
@@ -96,6 +97,7 @@ class GeminiService:
         self.api_calls = 0
         self.min_interval_sec = min_interval_sec
         self._last_call_ts = 0.0
+        self.on_retry = on_retry
 
     def _pace(self) -> None:
         """Pace requests to stay under the free-tier 15 RPM limit."""
@@ -139,6 +141,8 @@ class GeminiService:
             except Exception as exc:
                 last_exc = exc
                 if attempt < MAX_RETRIES and _is_retryable(exc):
+                    if self.on_retry:
+                        self.on_retry("Waiting for the model, retrying...")
                     delay = min(
                         65.0,
                         max(10.0, INITIAL_BACKOFF_SEC * (2 ** (attempt + 1)))

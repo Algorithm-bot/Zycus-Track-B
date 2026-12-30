@@ -9,11 +9,13 @@ import zipfile
 import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import asdict
+from datetime import date
 from pathlib import Path
 from xml.sax.saxutils import escape
 
 from pypdf import PdfReader
 from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY
 from reportlab.lib.pagesizes import LETTER
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import inch
@@ -21,7 +23,9 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from src.models import PipelineResult
+from src.config import JURISDICTION_PLACEHOLDER
+from src.models import Clause, PipelineResult
+from src.redliner import apply_redline_to_clause
 
 
 class PDFExtractionError(ValueError):
@@ -218,7 +222,7 @@ def build_pdf_report(result: PipelineResult) -> bytes:
     actions = [f.user_action for f in result.findings]
 
     story = [
-        p("Zycus Contract Redlining Report (Customer)", title_style),
+        p("INTERNAL REVIEW REPORT — Zycus Contract Redlining (Customer)", title_style),
         Spacer(1, 4),
     ]
 
@@ -300,6 +304,206 @@ def build_pdf_report(result: PipelineResult) -> bytes:
         story.append(Spacer(1, 8))
 
     doc.build(story)
+    return buf.getvalue()
+
+
+def sanitize_filename_part(value: str, fallback: str = "Document") -> str:
+    """Remove unsafe filename characters and collapse underscores."""
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", (value or "").strip()).strip("_")
+    return cleaned[:60] if cleaned else fallback
+
+
+def extract_contract_metadata(preamble: str, clauses: list[Clause]) -> tuple[str, str]:
+    """Extract (vendor_name, agreement_title) from contract text without hardcoding."""
+    lines = [ln.strip() for ln in (preamble or "").splitlines() if ln.strip()]
+    agreement_title = "Agreement"
+    for ln in lines:
+        if len(ln) <= 80 and not ln.lower().startswith(("this ", "between ", "entered ")):
+            agreement_title = ln
+            break
+
+    search_text = preamble or ""
+    if not search_text and clauses:
+        search_text = clauses[0].text
+
+    vendor_name = "Vendor"
+    m_vendor = re.search(
+        r"(?:between|and)\s+([A-Z][A-Za-z0-9&.,'\-\s]{1,70}?)\s*\(\s*\"?(?:Vendor|Provider|Supplier|Contractor)\"?\s*\)",
+        search_text,
+        re.IGNORECASE,
+    )
+    if m_vendor:
+        vendor_name = m_vendor.group(1).strip().rstrip(",")
+
+    return vendor_name, agreement_title
+
+
+def build_report_filenames(result: PipelineResult, today: date | None = None) -> tuple[str, str]:
+    """Return (internal_report_filename, clean_contract_filename)."""
+    d_str = (today or date.today()).isoformat()
+    vendor_raw, title_raw = extract_contract_metadata(result.preamble, result.clauses)
+    vendor = sanitize_filename_part(vendor_raw, "Vendor")
+    title = sanitize_filename_part(title_raw, "Agreement")
+    return (
+        f"INTERNAL_Review_{vendor}_{d_str}.pdf",
+        f"{vendor}_{title}_{d_str}.pdf",
+    )
+
+
+def _register_serif_fonts() -> tuple[str, str]:
+    """Register a Unicode serif TrueType font for clean contract PDFs."""
+    candidates = [
+        (r"C:\Windows\Fonts\times.ttf", r"C:\Windows\Fonts\timesbd.ttf"),
+        (r"C:\Windows\Fonts\georgia.ttf", r"C:\Windows\Fonts\georgiab.ttf"),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"),
+        ("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf", "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf"),
+    ]
+    for reg_path, bold_path in candidates:
+        if Path(reg_path).exists():
+            try:
+                if "ContractSerif" not in pdfmetrics.getRegisteredFontNames():
+                    pdfmetrics.registerFont(TTFont("ContractSerif", reg_path))
+                bold_name = "ContractSerif"
+                if Path(bold_path).exists():
+                    if "ContractSerif-Bold" not in pdfmetrics.getRegisteredFontNames():
+                        pdfmetrics.registerFont(TTFont("ContractSerif-Bold", bold_path))
+                    bold_name = "ContractSerif-Bold"
+                return "ContractSerif", bold_name
+            except Exception:
+                continue
+    return "Times-Roman", "Times-Bold"
+
+
+def build_clean_contract_parts(
+    result: PipelineResult,
+    jurisdiction_choice: str = "",
+) -> tuple[str, list[str]]:
+    """Build (preamble, list_of_clause_texts) applying ONLY accepted or edited redlines."""
+    j_val = (jurisdiction_choice or "").strip()
+    by_clause: dict[str, list] = {}
+    for f in result.findings:
+        by_clause.setdefault(f.clause_number, []).append(f)
+
+    clean_clauses: list[str] = []
+    for clause in result.clauses:
+        current_text = clause.text
+        for f in by_clause.get(clause.number, []):
+            if f.user_action not in ("accepted", "edited"):
+                continue
+            replacement = (
+                f.edited_redline.strip()
+                if f.user_action == "edited" and f.edited_redline.strip()
+                else f.proposed_redline.strip()
+            )
+            if not replacement:
+                continue
+            orig_excerpt = f.original_excerpt or f.exact_quote or ""
+            updated, applied = apply_redline_to_clause(current_text, orig_excerpt, replacement)
+            if applied:
+                current_text = updated
+            else:
+                current_text = replacement
+
+        if j_val and JURISDICTION_PLACEHOLDER in current_text:
+            current_text = current_text.replace(JURISDICTION_PLACEHOLDER, j_val)
+        clean_clauses.append(current_text)
+
+    return result.preamble, clean_clauses
+
+
+def get_clean_contract_blockers(
+    result: PipelineResult,
+    jurisdiction_choice: str = "",
+) -> list[str]:
+    """Return reasons why the clean contract cannot be downloaded yet."""
+    blockers: list[str] = []
+    for f in result.findings:
+        if f.decision in ("HUMAN_REVIEW", "AUTO_SUGGEST") and f.user_action == "pending":
+            blockers.append(
+                f"Clause {f.clause_number} ({f.clause_title}): undecided item — choose Accept, Edit, or Reject."
+            )
+
+    preamble, clean_clauses = build_clean_contract_parts(result, jurisdiction_choice)
+    full_text = "\n".join([preamble, *clean_clauses])
+    if JURISDICTION_PLACEHOLDER in full_text:
+        blockers.append(
+            f"Placeholder {JURISDICTION_PLACEHOLDER} remains in the contract — enter a governing law / jurisdiction."
+        )
+    return blockers
+
+
+def build_clean_contract_pdf(
+    result: PipelineResult,
+    jurisdiction_choice: str = "",
+) -> bytes:
+    """Build a clean, formatted contract PDF with serif font, bold headings, justified text, and page numbers."""
+    font_reg, font_bold = _register_serif_fonts()
+    _, agreement_title = extract_contract_metadata(result.preamble, result.clauses)
+    preamble, clean_clauses = build_clean_contract_parts(result, jurisdiction_choice)
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=LETTER,
+        leftMargin=0.85 * inch,
+        rightMargin=0.85 * inch,
+        topMargin=0.85 * inch,
+        bottomMargin=0.85 * inch,
+        title=agreement_title,
+        author="",
+        subject="",
+        creator="",
+    )
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "ContractTitle",
+        parent=styles["Normal"],
+        fontName=font_bold,
+        fontSize=14,
+        leading=18,
+        alignment=TA_CENTER,
+        spaceAfter=12,
+    )
+    body_style = ParagraphStyle(
+        "ContractBody",
+        parent=styles["Normal"],
+        fontName=font_reg,
+        fontSize=10.5,
+        leading=15,
+        alignment=TA_JUSTIFY,
+        spaceAfter=9,
+    )
+
+    story = []
+    preamble_lines = [ln.strip() for ln in (preamble or "").splitlines() if ln.strip()]
+    for idx, ln in enumerate(preamble_lines):
+        if idx == 0 and len(ln) <= 80 and not ln.lower().startswith(("this ", "between ", "entered ")):
+            story.append(Paragraph(escape(ln), title_style))
+        else:
+            story.append(Paragraph(escape(ln), body_style))
+
+    heading_re = re.compile(
+        r"^((?:(?:Section|Article|Clause)\s+)?\d+(?:\.\d+)*[.)]\s+[A-Z][A-Za-z0-9 &/,_-]{1,60}?(?:\.|:|\s[-–—]))\s*(.*)$",
+        re.DOTALL,
+    )
+    for clause_text in clean_clauses:
+        m = heading_re.match(clause_text.strip())
+        if m:
+            head = escape(m.group(1).strip())
+            rest = escape(m.group(2).strip())
+            markup = f"<b>{head}</b> {rest}" if rest else f"<b>{head}</b>"
+        else:
+            markup = escape(clause_text.strip())
+        story.append(Paragraph(markup.replace("\n", "<br/>"), body_style))
+
+    def _draw_page_number(canvas_obj, _doc) -> None:
+        canvas_obj.saveState()
+        canvas_obj.setFont(font_reg, 9)
+        canvas_obj.drawCentredString(LETTER[0] / 2.0, 0.5 * inch, f"Page {canvas_obj.getPageNumber()}")
+        canvas_obj.restoreState()
+
+    doc.build(story, onFirstPage=_draw_page_number, onLaterPages=_draw_page_number)
     return buf.getvalue()
 
 

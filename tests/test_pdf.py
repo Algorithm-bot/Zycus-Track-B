@@ -5,11 +5,21 @@ from __future__ import annotations
 import io
 import unittest
 
+from datetime import date
+
 from pypdf import PdfReader, PdfWriter
 from reportlab.pdfgen import canvas
 
 from src.models import Clause, Finding, PipelineResult
-from src.report import PDFExtractionError, build_pdf_report, extract_text_from_pdf_bytes
+from src.report import (
+    PDFExtractionError,
+    build_clean_contract_parts,
+    build_clean_contract_pdf,
+    build_pdf_report,
+    build_report_filenames,
+    extract_text_from_pdf_bytes,
+    get_clean_contract_blockers,
+)
 from src.segmenter import segment_contract
 
 
@@ -152,6 +162,151 @@ class TestPDFReport(unittest.TestCase):
         self.assertIn("Vendor’s", extracted)
         self.assertIn("ACCEPTED", extracted)
         self.assertIn("FAILED", extracted)
+
+
+class TestCleanContractToSend(unittest.TestCase):
+    def _sample_result(self) -> PipelineResult:
+        return PipelineResult(
+            model_name="gemini-3.5-flash-lite",
+            preamble=(
+                "VENDOR SERVICES AGREEMENT\n"
+                'This Agreement is entered into between Northwind Solutions/Pvt. Ltd. ("Vendor") and Zycus Inc. ("Customer").'
+            ),
+            clauses=[
+                Clause(
+                    "clause_1",
+                    "1",
+                    "Payment",
+                    "1. Payment. Customer shall pay within 15 days of receipt. Late fees accrue at 2% per month.",
+                ),
+                Clause(
+                    "clause_2",
+                    "2",
+                    "Indemnification",
+                    "2. Indemnification. Customer shall indemnify Vendor. Vendor has no obligations.",
+                ),
+                Clause(
+                    "clause_3",
+                    "3",
+                    "Governing Law",
+                    "3. Governing Law. Governed by the laws of Vendor's headquarters.",
+                ),
+            ],
+            findings=[
+                Finding(
+                    finding_id="F1",
+                    clause_number="1",
+                    clause_title="Payment",
+                    clause_text="1. Payment. Customer shall pay within 15 days of receipt. Late fees accrue at 2% per month.",
+                    rule_id="R6_PAYMENT_TERMS",
+                    rule_title="Payment Terms",
+                    exact_quote="within 15 days of receipt",
+                    quote_verified=True,
+                    decision="AUTO_SUGGEST",
+                    severity="escalate",
+                    reason="Net 15 is shorter than Net 30.",
+                    original_excerpt="within 15 days of receipt",
+                    proposed_redline="within 30 days of receipt",
+                    verification_passed=True,
+                    user_action="accepted",
+                ),
+                Finding(
+                    finding_id="F2",
+                    clause_number="2",
+                    clause_title="Indemnification",
+                    clause_text="2. Indemnification. Customer shall indemnify Vendor. Vendor has no obligations.",
+                    rule_id="R5_INDEMNIFICATION",
+                    rule_title="Mutual Indemnification",
+                    exact_quote="Customer shall indemnify Vendor. Vendor has no obligations.",
+                    quote_verified=True,
+                    decision="HUMAN_REVIEW",
+                    severity="escalate",
+                    reason="One-sided indemnity.",
+                    original_excerpt="Customer shall indemnify Vendor. Vendor has no obligations.",
+                    proposed_redline="Each party shall indemnify the other for its own breach.",
+                    verification_passed=True,
+                    user_action="rejected",
+                ),
+                Finding(
+                    finding_id="F3",
+                    clause_number="3",
+                    clause_title="Governing Law",
+                    clause_text="3. Governing Law. Governed by the laws of Vendor's headquarters.",
+                    rule_id="R7_GOVERNING_LAW",
+                    rule_title="Governing Law & Jurisdiction",
+                    exact_quote="Vendor's headquarters",
+                    quote_verified=True,
+                    decision="HUMAN_REVIEW",
+                    severity="negotiate",
+                    reason="Tied to Vendor.",
+                    original_excerpt="Vendor's headquarters",
+                    proposed_redline="[CHOOSE_JURISDICTION]",
+                    verification_passed=True,
+                    user_action="accepted",
+                ),
+            ],
+            api_calls=9,
+        )
+
+    def test_filenames_sanitize_unsafe_characters(self) -> None:
+        res = self._sample_result()
+        internal_name, clean_name = build_report_filenames(res, today=date(2026, 12, 30))
+        self.assertEqual(internal_name, "INTERNAL_Review_Northwind_Solutions_Pvt_Ltd_2026-12-30.pdf")
+        self.assertEqual(clean_name, "Northwind_Solutions_Pvt_Ltd_VENDOR_SERVICES_AGREEMENT_2026-12-30.pdf")
+
+    def test_blockers_catch_pending_items_and_placeholder(self) -> None:
+        res = self._sample_result()
+        # Placeholder remains when jurisdiction_choice is empty
+        blockers = get_clean_contract_blockers(res, jurisdiction_choice="")
+        self.assertEqual(len(blockers), 1)
+        self.assertIn("[CHOOSE_JURISDICTION]", blockers[0])
+
+        # Pending item blocks download
+        res.findings[0].user_action = "pending"
+        blockers2 = get_clean_contract_blockers(res, jurisdiction_choice="the State of Delaware")
+        self.assertEqual(len(blockers2), 1)
+        self.assertIn("Clause 1", blockers2[0])
+
+    def test_partial_clause_redline_rejected_and_edited_text(self) -> None:
+        res = self._sample_result()
+        # F1 accepted (partial clause replacement), F2 rejected (keeps original), F3 edited
+        res.findings[2].user_action = "edited"
+        res.findings[2].edited_redline = "the State of New York"
+
+        self.assertEqual(get_clean_contract_blockers(res), [])
+        preamble, clauses = build_clean_contract_parts(res)
+
+        # Partial replacement preserved surrounding sentence in Clause 1
+        self.assertIn("within 30 days of receipt.", clauses[0])
+        self.assertIn("Late fees accrue at 2% per month.", clauses[0])
+
+        # Rejected F2 kept original wording
+        self.assertIn("Customer shall indemnify Vendor. Vendor has no obligations.", clauses[1])
+
+        # Edited F3 used edited text
+        self.assertIn("the State of New York", clauses[2])
+
+    def test_all_accepted_clean_pdf_has_no_internal_text_or_metadata(self) -> None:
+        res = self._sample_result()
+        res.findings[1].user_action = "accepted"
+        pdf_bytes = build_clean_contract_pdf(res, jurisdiction_choice="the State of Delaware")
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        extracted = "\n".join(p.extract_text() or "" for p in reader.pages)
+
+        self.assertIn("VENDOR SERVICES AGREEMENT", extracted)
+        self.assertIn("within 30 days of receipt", extracted)
+        self.assertIn("Each party shall indemnify the other for its own breach.", extracted)
+        self.assertIn("the State of Delaware", extracted)
+        self.assertIn("Page 1", extracted)
+
+        # No internal review wording or metadata
+        lower_text = extracted.lower()
+        for forbidden in ("gemini", "human_review", "auto_suggest", "playbook", "zycus review", "severity"):
+            self.assertNotIn(forbidden, lower_text)
+        meta = reader.metadata or {}
+        self.assertEqual(meta.get("/Author", ""), "")
+        self.assertEqual(meta.get("/Subject", ""), "")
+        self.assertEqual(meta.get("/Creator", ""), "")
 
 
 if __name__ == "__main__":

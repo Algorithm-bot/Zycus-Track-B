@@ -60,12 +60,17 @@ def run_pipeline(
     if not clauses:
         return result
 
-    gemini = GeminiService(model_name=model_name, api_key=api_key)
+    gemini = GeminiService(
+        model_name=model_name,
+        api_key=api_key,
+        on_retry=lambda msg: log("Retry", msg),
+    )
 
     findings: list[Finding] = []
     finding_idx = 0
 
     for clause in clauses:
+        clause_findings: list[Finding] = []
         # Step 2: Analyze
         log("Step 2: Analyze", f"Analyzing Clause {clause.number} ({clause.title}) with playbook tool...")
         try:
@@ -73,6 +78,7 @@ def run_pipeline(
         except Exception as exc:
             finding_idx += 1
             log("Step 2: Analyze", f"Clause {clause.number} analysis error -> HUMAN_REVIEW ({exc})")
+            log("Clause Done", f"Clause {clause.number}: failed")
             findings.append(
                 Finding(
                     finding_id=f"F{finding_idx}",
@@ -170,27 +176,39 @@ def run_pipeline(
                 has_error=has_error,
             )
 
-            findings.append(
-                Finding(
-                    finding_id=fid,
-                    clause_number=clause.number,
-                    clause_title=clause.title,
-                    clause_text=clause.text,
-                    rule_id=check.rule_id,
-                    rule_title=check.rule_title,
-                    exact_quote=fact.exact_quote,
-                    quote_verified=check.quote_verified,
-                    decision=decision,
-                    severity=check.severity,
-                    reason=check.reason,
-                    original_excerpt=orig_excerpt,
-                    proposed_redline=proposed,
-                    verification_passed=ver_passed,
-                    verification_notes=ver_notes,
-                    retry_count=retries,
-                    error=ver_notes if has_error else "",
-                )
+            f_obj = Finding(
+                finding_id=fid,
+                clause_number=clause.number,
+                clause_title=clause.title,
+                clause_text=clause.text,
+                rule_id=check.rule_id,
+                rule_title=check.rule_title,
+                exact_quote=fact.exact_quote,
+                quote_verified=check.quote_verified,
+                decision=decision,
+                severity=check.severity,
+                reason=check.reason,
+                original_excerpt=orig_excerpt,
+                proposed_redline=proposed,
+                verification_passed=ver_passed,
+                verification_notes=ver_notes,
+                retry_count=retries,
+                error=ver_notes if has_error else "",
             )
+            findings.append(f_obj)
+            clause_findings.append(f_obj)
+
+        if any(cf.error for cf in clause_findings):
+            clause_outcome = "failed"
+        elif any(cf.decision == "HUMAN_REVIEW" for cf in clause_findings):
+            clause_outcome = "needs your review"
+        elif any(cf.decision == "AUTO_SUGGEST" for cf in clause_findings):
+            clause_outcome = "fixes suggested"
+        elif any(cf.decision == "COMPLIANT" for cf in clause_findings):
+            clause_outcome = "compliant"
+        else:
+            clause_outcome = "no rule"
+        log("Clause Done", f"Clause {clause.number}: {clause_outcome}")
 
     result.findings = findings
     result.api_calls = gemini.api_calls
